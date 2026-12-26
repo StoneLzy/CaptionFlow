@@ -2,7 +2,6 @@ import json
 from pathlib import Path
 from uuid import UUID
 
-import httpx
 from fastapi import UploadFile
 from pydantic import ValidationError
 
@@ -19,7 +18,7 @@ from app.jobs.validation import (
     ALLOWED_SRT_EXTENSIONS,
     ALLOWED_VIDEO_EXTENSIONS,
     format_validation_error,
-    read_upload_with_limit,
+    save_upload,
     validate_upload_extension,
 )
 from app.translation.openai_compatible import OpenAICompatibleProvider
@@ -29,9 +28,7 @@ def sanitize_job_config(config: JobCreate) -> JobCreate:
     if not config.provider_settings.api_key:
         return config
     return config.model_copy(
-        update={
-            "provider_settings": config.provider_settings.model_copy(update={"api_key": ""})
-        }
+        update={"provider_settings": config.provider_settings.model_copy(update={"api_key": ""})}
     )
 
 
@@ -39,14 +36,15 @@ class JobService:
     def __init__(self, *, repo: JobRepository, data_dir: Path) -> None:
         self.repo = repo
         self.data_dir = data_dir
-        self._http_client: httpx.AsyncClient | None = None
 
     def parse_config(self, config_json: str) -> JobCreate:
         if not config_json.strip():
             return sanitize_job_config(JobCreate())
         try:
             payload = json.loads(config_json)
-            config = JobCreate(**payload)
+            config = JobCreate.model_validate(payload)
+            if not config.output_formats:
+                raise ValueError("Select at least one output format")
         except json.JSONDecodeError as exc:
             raise ValueError(f"Invalid config_json: {exc.msg}") from exc
         except ValidationError as exc:
@@ -72,36 +70,40 @@ class JobService:
         if config.track_mux_settings.enabled and audio_file is None:
             raise ValueError("audio file is required when track mux is enabled")
 
-        job = self.repo.create_job(
-            filename=self.resolve_initial_filename(config, file.filename or "input.mp4"),
-            config=config,
+        mux = config.track_mux_settings.enabled
+        suffix = validate_upload_extension(
+            file.filename,
+            ALLOWED_VIDEO_EXTENSIONS
+            if mux
+            else ALLOWED_VIDEO_EXTENSIONS | ALLOWED_AUDIO_EXTENSIONS,
+            "Video file" if mux else "Media file",
         )
-        job_dir = self.data_dir / "jobs" / str(job.id)
-        job_dir.mkdir(parents=True, exist_ok=True)
-
-        if config.track_mux_settings.enabled:
-            video_suffix = validate_upload_extension(
-                file.filename, ALLOWED_VIDEO_EXTENSIONS, "Video file"
-            )
-            video_path = job_dir / f"input_video{video_suffix}"
-            video_path.write_bytes(await read_upload_with_limit(file, max_bytes=max_upload_bytes))
+        # ffmpeg probes the content. Keep a single canonical path for resumable media jobs.
+        files = {f"input_video{suffix}" if mux else "input.mp4": file}
+        if mux and audio_file is not None:
             audio_suffix = validate_upload_extension(
                 audio_file.filename, ALLOWED_AUDIO_EXTENSIONS, "Audio file"
             )
-            audio_path = job_dir / f"input_audio{audio_suffix}"
-            audio_path.write_bytes(
-                await read_upload_with_limit(audio_file, max_bytes=max_upload_bytes)
-            )
-        else:
-            video_suffix = validate_upload_extension(
-                file.filename, ALLOWED_VIDEO_EXTENSIONS, "Video file"
-            )
-            target = job_dir / f"input{video_suffix}"
-            target.write_bytes(await read_upload_with_limit(file, max_bytes=max_upload_bytes))
-            if target.name != "input.mp4":
-                (job_dir / "input.mp4").write_bytes(target.read_bytes())
+            files[f"input_audio{audio_suffix}"] = audio_file
+        return await self._save_files(config, file.filename or "input.mp4", files, max_upload_bytes)
 
-        return self.repo.update_stage(job.id, StageName.UPLOAD, StageStatus.COMPLETED, percent=100)
+    async def _save_files(
+        self, config: JobCreate, name: str, files: dict[str, UploadFile], limit: int
+    ) -> JobSummary:
+        job = self.repo.create_job(
+            filename=self.resolve_initial_filename(config, name), config=config
+        )
+        job_dir = self.data_dir / "jobs" / str(job.id)
+        try:
+            job_dir.mkdir(parents=True, exist_ok=True)
+            for filename, upload in files.items():
+                await save_upload(upload, job_dir / filename, max_bytes=limit)
+            return self.repo.update_stage(
+                job.id, StageName.UPLOAD, StageStatus.COMPLETED, percent=100
+            )
+        except BaseException:
+            self.repo.delete_job(job.id, data_dir=self.data_dir)
+            raise
 
     async def create_ytdlp_video_job(self, *, config_json: str) -> JobSummary:
         config = self.parse_config(config_json)
@@ -136,45 +138,29 @@ class JobService:
     ) -> JobSummary:
         config = self.parse_config(config_json)
         validate_upload_extension(file.filename, ALLOWED_SRT_EXTENSIONS, "SRT file")
-        job = self.repo.create_job(
-            filename=self.resolve_initial_filename(config, file.filename or "source.srt"),
-            config=config,
+        return await self._save_files(
+            config, file.filename or "source.srt", {"source.srt": file}, max_upload_bytes
         )
-        job_dir = self.data_dir / "jobs" / str(job.id)
-        job_dir.mkdir(parents=True, exist_ok=True)
-        (job_dir / "source.srt").write_bytes(
-            await read_upload_with_limit(file, max_bytes=max_upload_bytes)
-        )
-        return self.repo.update_stage(job.id, StageName.UPLOAD, StageStatus.COMPLETED, percent=100)
 
-    def get_http_client(self, settings: Settings) -> httpx.AsyncClient:
-        if self._http_client is None:
-            self._http_client = httpx.AsyncClient(
-                timeout=settings.provider_timeout_seconds,
-                trust_env=False,
-            )
-        return self._http_client
-
-    def build_runner(self, settings: Settings) -> JobRunner:
+    def build_runner(self, settings: Settings, *, translate: bool = True) -> JobRunner:
         return JobRunner(
             repo=self.repo,
             data_dir=self.data_dir,
             settings=settings,
             provider=OpenAICompatibleProvider(
-                client=self.get_http_client(settings),
                 timeout_seconds=settings.provider_timeout_seconds,
                 max_retries=settings.provider_max_retries,
             ),
             default_provider_settings=ProviderSettings(
                 base_url=settings.provider_base_url,
-                api_key=resolve_provider_api_key(settings.provider_api_key),
+                api_key=resolve_provider_api_key(settings.provider_api_key) if translate else "",
                 model=settings.provider_model,
             ),
         )
 
     async def run_job(self, job_id: UUID, settings: Settings) -> None:
         job_dir = self.data_dir / "jobs" / str(job_id)
-        runner = self.build_runner(settings)
+        runner = self.build_runner(settings, translate=self.repo.get_job(job_id).enable_translation)
         if (job_dir / "source.srt").exists():
             await runner.run_srt_job(job_id)
             return
@@ -194,7 +180,9 @@ class JobService:
     def resolve_subtitle_source_for_job(self, job_id: UUID, settings: Settings) -> Path:
         job_dir = self.data_dir / "jobs" / str(job_id)
         job = self.repo.get_job(job_id)
-        return self.build_runner(settings).resolve_subtitle_source(job_dir, job.config)
+        return self.build_runner(settings, translate=False).resolve_subtitle_source(
+            job_dir, job.config
+        )
 
     def read_job_log(self, job_id: UUID, log_name: str) -> str:
         allowed = {

@@ -4,12 +4,7 @@ from app.subtitles.schemas import SubtitleSegment
 def parse_timestamp(value: str) -> int:
     hours, minutes, rest = value.split(":")
     seconds, milliseconds = rest.split(",")
-    return (
-        int(hours) * 3_600_000
-        + int(minutes) * 60_000
-        + int(seconds) * 1_000
-        + int(milliseconds)
-    )
+    return int(hours) * 3_600_000 + int(minutes) * 60_000 + int(seconds) * 1_000 + int(milliseconds)
 
 
 def format_timestamp(ms: int) -> str:
@@ -21,7 +16,12 @@ def format_timestamp(ms: int) -> str:
 
 def parse_srt(content: str) -> list[SubtitleSegment]:
     blocks = [
-        block.strip() for block in content.replace("\r\n", "\n").split("\n\n") if block.strip()
+        block.strip()
+        for block in content.lstrip("\ufeff")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .split("\n\n")
+        if block.strip()
     ]
     segments: list[SubtitleSegment] = []
     for block in blocks:

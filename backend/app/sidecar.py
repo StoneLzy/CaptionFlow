@@ -24,7 +24,13 @@ def parse_args() -> argparse.Namespace:
 
 
 def ensure_parent_dirs() -> None:
-    for env_name in ("TM_DATA_DIR", "TM_SQLITE_PATH", "TM_MODELS_DIR", "TM_LOGS_DIR", "TM_SETTINGS_PATH"):
+    for env_name in (
+        "TM_DATA_DIR",
+        "TM_SQLITE_PATH",
+        "TM_MODELS_DIR",
+        "TM_LOGS_DIR",
+        "TM_SETTINGS_PATH",
+    ):
         value = os.environ.get(env_name)
         if not value:
             continue
@@ -38,6 +44,21 @@ def main() -> None:
     if args.port <= 0:
         raise SystemExit("--port must be a positive integer")
     ensure_parent_dirs()
+    # Only the desktop sidecar owns this database. Never mark another live
+    # instance's jobs as interrupted.
+    import fcntl
+
+    from app.core.config import get_settings
+    from app.jobs.failure import mark_job_failure
+    from app.jobs.repository import JobRepository
+    from app.jobs.schemas import JobStatus
+
+    repo = JobRepository(get_settings().sqlite_path)
+    lock = get_settings().sqlite_path.with_suffix(".lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for job in repo.list_jobs():
+        if job.status == JobStatus.RUNNING:
+            mark_job_failure(repo, job.id, "Application closed during processing")
     uvicorn.run(
         "app.main:app",
         host=args.host,

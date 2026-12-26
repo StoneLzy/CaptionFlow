@@ -16,20 +16,16 @@ def validate_upload_extension(filename: str | None, allowed: set[str], label: st
     return suffix or next(iter(allowed))
 
 
-async def read_upload_with_limit(file: UploadFile, *, max_bytes: int) -> bytes:
-    chunks: list[bytes] = []
+async def save_upload(file: UploadFile, path: Path, *, max_bytes: int) -> None:
     total = 0
-    while True:
-        chunk = await file.read(1024 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            raise ValueError(f"Upload exceeds maximum size of {max_bytes // (1024 * 1024)} MB")
-        chunks.append(chunk)
-    if total == 0:
+    with path.open("xb") as target:
+        while chunk := await file.read(1024 * 1024):
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Upload exceeds maximum size of {max_bytes // (1024 * 1024)} MB")
+            target.write(chunk)
+    if not total:
         raise ValueError("Upload file is empty")
-    return b"".join(chunks)
 
 
 def format_validation_error(exc: ValidationError) -> str:

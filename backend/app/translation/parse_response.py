@@ -29,6 +29,8 @@ def parse_translation_payload(content: str) -> list[TranslatedSegment]:
 
     items: list[TranslatedSegment] = []
     for raw_item in raw_items:
+        if not isinstance(raw_item["text"], str):
+            raise ValueError("Translation text must be a string")
         items.append(
             TranslatedSegment(
                 id=int(raw_item["id"]),
@@ -44,10 +46,12 @@ def validate_items(
 ) -> None:
     expected_ids = [segment.index for segment in expected_segments]
     actual_ids = [item.id for item in items]
+    if len(set(expected_ids)) != len(expected_ids):
+        raise ValueError("Duplicate subtitle IDs")
     if set(actual_ids) != set(expected_ids):
         raise ValueError("translation result IDs do not match input segment IDs")
     if actual_ids != expected_ids:
         raise ValueError("translation result IDs are out of order")
     for item in items:
-        if not item.text:
+        if not item.text.strip():
             raise ValueError(f"translation for segment {item.id} is empty")

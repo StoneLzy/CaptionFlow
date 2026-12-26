@@ -1,10 +1,14 @@
 # CaptionFlow
 
-**English** — CaptionFlow is a local-first macOS app for video transcription and subtitle translation. Upload a video or SRT, fetch from a URL with yt-dlp, transcribe with WhisperKit, optionally merge subtitles and translate through OpenAI-compatible APIs. Jobs and outputs stay on your Mac.
+**English** — CaptionFlow is a local-first macOS app for video transcription and subtitle translation. Add videos, audio or SRT files in batches, fetch from a URL with yt-dlp, transcribe with WhisperKit, optionally merge subtitles and translate through OpenAI-compatible APIs. Jobs and outputs stay on your Mac. Optional translation sends subtitle text to your provider.
 
-本地优先的视频转写与字幕翻译工作台。React/Vite 前端 + FastAPI 后端，macOS 初版以 **Tauri v2 桌面 App** 交付，默认 ASR 为 **WhisperKit**（Apple Silicon / CoreML）。
+本地优先的视频转写与字幕翻译工作台。React/Vite 前端 + FastAPI 后端，macOS 版以 **Tauri v2 桌面 App** 交付，默认 ASR 为 **WhisperKit**（Apple Silicon / CoreML）。
 
 > **安全说明**：本项目设计为**本机单人使用**。默认 API 无认证、无限流，请勿将服务暴露到公网或不可信局域网。Provider API Key 可通过应用设置保存到 macOS Keychain，也可使用 `.env`；不会写入任务数据库或 `settings.json`。
+
+[下载 v0.2.0（Apple Silicon）](https://github.com/StoneLzy/CaptionFlow/releases/tag/v0.2.0) · [查看字幕预览](docs/screenshots/captions.png) · [本版评估与后续建议](docs/v0.2-review.md)
+
+![CaptionFlow 新建任务界面，示例数据](docs/screenshots/workspace.png)
 
 ## 目录
 
@@ -27,8 +31,8 @@
 
 ### 任务与媒体
 
-- **三种入口**：本地上传视频、上传 SRT、yt-dlp URL 拉取
-- **支持格式**：视频 `.mp4 .mkv .webm .mov .avi .m4v .ts .flv`；外部音轨 `.m4a .aac .mp3 .wav .flac .ogg .opus .wma`
+- 拖入一个或多个视频、音频或 SRT 文件，或者粘贴 yt-dlp 支持的网页链接。每个文件会生成一个任务，按提交顺序处理。
+- **支持格式**：视频 `.mp4 .mkv .webm .mov .avi .m4v .ts .flv`；音频及外部音轨 `.m4a .aac .mp3 .wav .flac .ogg .opus .wma`
 - **音轨合成**：可选上传外部音轨，ffmpeg 流拷贝合成后再转写（`transcribe_from`: `external_audio` | `muxed`）
 - **yt-dlp**：预设 `best` / `best_1080p` / `best_720p` / `custom`；支持全局或任务级 cookies
 
@@ -43,12 +47,13 @@
 
 - **OpenAI-compatible** 批量翻译，支持自定义 **system_prompt** 与 **术语表**
 - **目标语言**：简中（默认）、繁中、en、ja、fr、de
-- **输出格式**：SRT / TXT / MD / JSON；开启翻译时还可生成双语 TXT / MD（**无双语 SRT**）
-- 默认 `enable_translation: true`；仅转写时在 UI 关闭翻译，或创建任务时在 `config_json` 中设 `"enable_translation": false`
+- **输出格式**：SRT / TXT / MD / JSON；开启翻译时可同时生成双语 SRT / TXT / MD
+- 桌面端未配置服务时默认关闭翻译，之后沿用上次选择。启用后会将字幕文本、术语表和提示词发送至指定服务。API 默认启用翻译，仅本地处理请在 `config_json` 中设 `"enable_translation": false`
 
 ### 工作台 UI
 
-- 三栏布局：任务历史、配置表单、进度时间线
+- 左侧按文件名或状态筛选任务。用 ⌘N 回到新建任务，切换任务或打开设置时保留当前草稿。
+- 任务完成后可按时间码查看原文和译文，搜索后复制匹配的字幕。预览每次显示 100 条，搜索与复制覆盖所有匹配项。
 - 任务管理：删除 / 取消 / 重命名、失败重跑、**从已有产物继续重试**、仅重试翻译
 - 产物下载、自定义单个 Job 输出目录、打开输出目录、yt-dlp / WhisperKit 日志查看
 - 表单默认值持久化、依赖健康状态提示、**中英 i18n**
@@ -108,7 +113,7 @@ Job 工作目录默认位于：`~/Library/Application Support/CaptionFlow/Data/j
 - **任务名称**：用于历史记录显示；不填时使用上传文件名、URL 或 yt-dlp 下载标题。
 - **输出目录**：最终 SRT / TXT / Markdown / JSON 会复制到该目录；不填则留在默认 Job 工作目录。输入文件、中间缓存、日志仍保存在内部工作目录。
 
-失败重试会尽量复用已有产物：已下载的视频、已合成音轨、已转写字幕、已翻译字幕会被检测并跳过，避免从头重新跑。
+选择「重试翻译」会再次调用模型，可能产生费用。「重新运行」会尽量复用已有的下载、合成、转写和翻译结果。
 
 ## 先决条件
 
@@ -222,7 +227,7 @@ cd frontend && npm install && npm run dev
 
 ## macOS 桌面应用
 
-CaptionFlow 的 macOS 初版以 Tauri App 交付：React 前端 + PyInstaller 打包的 FastAPI sidecar + 内置 WhisperKit runtime。
+CaptionFlow 的 macOS 版以 Tauri App 交付：React 前端 + PyInstaller 打包的 FastAPI sidecar + 内置 WhisperKit runtime。
 
 ### 构建先决条件
 
@@ -239,14 +244,14 @@ npm install                      # 根目录（Tauri CLI）
 cd frontend && npm install && cd ..
 
 npm run tauri:dev                # sidecar 构建 + 前端 dev + Tauri 窗口
-npm run tauri:build              # → release/CaptionFlow.app + .dmg
+npm run tauri:build              # → src-tauri/target/release/bundle/
 ```
 
 构建产物：
 
 ```text
 release/CaptionFlow.app
-release/CaptionFlow_0.1.1_aarch64.dmg
+release/CaptionFlow_0.2.0_aarch64.dmg
 ```
 
 后端运行时输出至 `runtime/backend/captionflow-backend/`，并以 PyInstaller `--onedir` 形式打进 App，避免 `--onefile` 每次启动前的解压等待。
@@ -364,7 +369,7 @@ curl -X POST http://127.0.0.1:8000/api/jobs/srt \
 curl -X POST http://127.0.0.1:8000/api/jobs/{id}/run
 ```
 
-**上传视频**
+**上传视频或音频**
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/jobs/video \
@@ -401,6 +406,7 @@ curl http://127.0.0.1:8000/api/settings                                # 当前�
 curl -X PATCH http://127.0.0.1:8000/api/jobs/{id} \
   -H 'Content-Type: application/json' \
   -d '{"filename":"my-job-name"}'                                      # 重命名
+curl http://127.0.0.1:8000/api/jobs/{id}/captions                # 读取带时间码的字幕与译文
 curl -X POST http://127.0.0.1:8000/api/jobs/{id}/run                   # 启动 / 重跑
 curl -X POST http://127.0.0.1:8000/api/jobs/{id}/translate             # 仅重试翻译
 curl -X POST http://127.0.0.1:8000/api/jobs/{id}/cancel                # 取消
@@ -426,17 +432,22 @@ Provider 连接测试（`POST /api/settings/provider/test`）会对 `{base_url}/
 | 产物键 | 条件 |
 |--------|------|
 | `transcript_srt` / `transcript_txt` / `transcript_md` / `transcript_json` | 按勾选格式 |
-| `merged_srt` | 启用字幕合并时 |
+| `merged_srt` | 开启合并且选择 SRT |
+| `source_srt` | 导入 SRT 并保留原始分段，选择 SRT |
+| `source_txt` / `source_md` | SRT 转换或合并后不翻译，选择 TXT 或 MD |
+| `subtitles_json` | 导入 SRT 或进行合并、翻译并选择 JSON，含处理后的时间码与可选译文 |
 | `translation_srt` | 勾选 srt 且启用翻译 |
-| `bilingual_txt` / `bilingual_md` | 勾选 txt/md 且启用翻译（**无双语 SRT**） |
+| `bilingual_srt` / `bilingual_txt` / `bilingual_md` | 启用翻译并选择对应格式，双语 SRT 原文在上 |
 
-开启合并/翻译时，内部仍可能生成 `transcript.srt` 供流水线使用，但不会出现在 outputs 中（若未勾选 SRT）。
+新任务会在内部目录保留带时间码的 SRT 供预览和重试。只向自定义目录复制选中的格式。桌面端按输入文件名为副本添加前缀，遇到同名文件会追加编号。删除任务会移除内部目录，保留自定义目录中的副本。
+
+![字幕搜索、对照与导出，使用示例译文](docs/screenshots/captions.png)
 
 ## 开发与测试
 
 ```bash
 conda activate captionflow
-python -m pytest                 # backend/tests（~130+ 用例）
+python -m pytest                 # backend/tests（153 项用例）
 python -m ruff check backend
 
 cd frontend
@@ -487,13 +498,13 @@ python -m pytest
 
 适合个人本地使用，公开使用前请了解：
 
-- **无字幕预览**；ASR 进度为时长估算，非真实回调
-- **WhisperKit 每 job 冷启动 server**；无双语 SRT 导出
-- 无账号/多用户、无外部任务队列；前端 2s 轮询，无 WebSocket
+- 转写进度按时长估算。旧任务缺少带时间码的字幕文件时无法预览。
+- WhisperKit 每个任务单独启动。取消正在进行的外部调用可能需要等到该阶段返回，后续任务会等待资源释放。
+- 任务队列在进程内串行运行。桌面端重启后，中断的任务会标记为失败，可手动重新运行。
 - API 完全开放；上传仅校验扩展名与大小，无 MIME 内容校验
 - macOS App 为 ad-hoc 签名，未经 notarization
 
-完整成熟度评估见 [`docs/maturity-audit.md`](docs/maturity-audit.md)。
+本版评估见 [v0.2 体验与工程检查](docs/v0.2-review.md)。
 
 ## 相关文档
 

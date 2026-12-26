@@ -75,6 +75,7 @@ class TrackMuxSettings(BaseModel):
 
 class JobCreate(BaseModel):
     job_name: str = ""
+    export_prefix: str = ""
     output_directory: str = ""
     media_source: MediaSource = MediaSource.UPLOAD
     ytdlp_settings: YtdlpSettings = Field(default_factory=YtdlpSettings)
@@ -97,6 +98,8 @@ class JobSummary(BaseModel):
     created_at: datetime
     updated_at: datetime
     output_directory: str = ""
+    enable_translation: bool = True
+    target_language: TargetLanguage = DEFAULT_TARGET_LANGUAGE
     progress: list[StageProgress]
     error_summary: str | None = None
     outputs: dict[str, str] = Field(default_factory=dict)

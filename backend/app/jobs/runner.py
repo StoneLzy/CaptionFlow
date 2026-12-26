@@ -1,7 +1,7 @@
 import threading
 import time
-from contextlib import contextmanager
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
 
@@ -9,21 +9,30 @@ from app.asr.factory import asr_config_from_settings, build_transcriber
 from app.asr.schemas import TranscribeRequest
 from app.core.config import Settings
 from app.core.progress import StageName, StageStatus
-from app.jobs.names import sanitize_job_display_name
-from app.jobs.repository import JobRepository
-from app.jobs.schemas import JobCreate, JobStatus, MediaSource, OutputFormat, ProviderSettings, TranscribeAudioSource
+from app.jobs.captions import read_track, render_subtitles
 from app.jobs.export_outputs import (
     collect_transcript_outputs,
     export_final_outputs,
     wants_format,
 )
 from app.jobs.failure import JobCancelledError, mark_job_failure
+from app.jobs.names import sanitize_job_display_name
+from app.jobs.repository import JobRepository
+from app.jobs.schemas import (
+    JobCreate,
+    JobStatus,
+    MediaSource,
+    OutputFormat,
+    ProviderSettings,
+    TranscribeAudioSource,
+)
 from app.media.mux import copy_as_input_mp4, find_track_file, mux_video_audio_stream_copy
 from app.media.ytdlp import download_media
 from app.subtitles.merge import merge_segments
 from app.subtitles.schemas import SubtitleSegment
-from app.subtitles.srt import format_srt, format_timestamp, parse_srt
+from app.subtitles.srt import format_timestamp
 from app.translation.batching import chunk_segments, merge_translation_results
+from app.translation.parse_response import validate_items
 from app.translation.provider import TranslatedSegment, TranslationResult
 from app.whisper.audio import (
     extract_audio_wav,
@@ -69,6 +78,13 @@ class JobRunner:
 
     def resolve_provider_settings(self, settings: ProviderSettings) -> ProviderSettings:
         defaults = self.default_provider_settings
+        if (
+            settings.base_url
+            and defaults.api_key
+            and not settings.api_key
+            and settings.base_url.rstrip("/") != defaults.base_url.rstrip("/")
+        ):
+            raise ValueError("Provider URL changed. Check translation settings before retrying.")
         return ProviderSettings(
             base_url=settings.base_url or defaults.base_url,
             api_key=settings.api_key or defaults.api_key,
@@ -109,33 +125,10 @@ class JobRunner:
                 return path
         return None
 
-    def existing_subtitle_outputs(self, job_dir: Path, config: JobCreate) -> dict[str, str] | None:
-        outputs: dict[str, str] = {}
-        required: list[tuple[Path, str]] = []
-
-        if config.merge_settings.enabled and wants_format(config, OutputFormat.SRT):
-            required.append((job_dir / "merged.srt", "merged_srt"))
-
-        if config.enable_translation:
-            if wants_format(config, OutputFormat.SRT):
-                required.append((job_dir / "translation.srt", "translation_srt"))
-            if wants_format(config, OutputFormat.TXT):
-                required.append((job_dir / "bilingual.txt", "bilingual_txt"))
-            if wants_format(config, OutputFormat.MD):
-                required.append((job_dir / "bilingual.md", "bilingual_md"))
-
-        if not required:
-            return None
-
-        for path, key in required:
-            if not path.is_file():
-                return None
-            outputs[key] = str(path)
-        return outputs
-
     def finalize_outputs(self, job_id: UUID, outputs: dict[str, str]) -> dict[str, str]:
         job = self.repo.get_job(job_id)
         job_dir = self.data_dir / "jobs" / str(job_id)
+        self.ensure_job_active(job_id)
         return export_final_outputs(outputs=outputs, config=job.config, job_dir=job_dir)
 
     def resolve_transcription_source(self, job_dir: Path, config: JobCreate) -> Path:
@@ -194,7 +187,9 @@ class JobRunner:
             detail="Downloading media",
         )
         self.ensure_job_active(job_id)
-        cookies_file = config.ytdlp_settings.cookies_file.strip() or self.settings.ytdlp_cookies_file
+        cookies_file = (
+            config.ytdlp_settings.cookies_file.strip() or self.settings.ytdlp_cookies_file
+        )
         result = download_media(
             url,
             job_dir,
@@ -378,15 +373,21 @@ class JobRunner:
         if wants_format(config, OutputFormat.TXT):
             txt_blocks: list[str] = []
             for source, translated in zip(source_segments, translated_segments, strict=True):
-                time_range = f"{format_timestamp(source.start_ms)} --> {format_timestamp(source.end_ms)}"
-                txt_blocks.append(f"[{source.index}] {time_range}\n{source.text}\n{translated.text}\n")
+                time_range = (
+                    f"{format_timestamp(source.start_ms)} --> {format_timestamp(source.end_ms)}"
+                )
+                txt_blocks.append(
+                    f"[{source.index}] {time_range}\n{source.text}\n{translated.text}\n"
+                )
             txt_path = job_dir / "bilingual.txt"
             txt_path.write_text("\n".join(txt_blocks), encoding="utf-8")
             outputs["bilingual_txt"] = str(txt_path)
         if wants_format(config, OutputFormat.MD):
             md_rows = ["| # | Time | Source | Translation |", "|---:|---|---|---|"]
             for source, translated in zip(source_segments, translated_segments, strict=True):
-                time_range = f"{format_timestamp(source.start_ms)} --> {format_timestamp(source.end_ms)}"
+                time_range = (
+                    f"{format_timestamp(source.start_ms)} --> {format_timestamp(source.end_ms)}"
+                )
                 escaped_source = source.text.replace("|", "\\|").replace("\n", "<br>")
                 escaped_translation = translated.text.replace("|", "\\|").replace("\n", "<br>")
                 md_rows.append(
@@ -411,9 +412,6 @@ class JobRunner:
         config = asr_config_from_settings(self.settings, job.config)
         transcriber = build_transcriber(config)
         output_prefix = job_dir / "transcript"
-        pipeline_requires_srt = (
-            job.config.merge_settings.enabled or job.config.enable_translation
-        )
         transcriber.transcribe(
             TranscribeRequest(
                 audio_path=audio_path,
@@ -422,7 +420,7 @@ class JobRunner:
                 source_language=job.config.source_language,
                 whisper_settings=job.config.whisper_settings,
                 output_formats=[fmt.value for fmt in job.config.output_formats],
-                pipeline_requires_srt=pipeline_requires_srt,
+                pipeline_requires_srt=True,
             )
         )
         srt_path = output_prefix.with_suffix(".srt")
@@ -451,7 +449,9 @@ class JobRunner:
         total_batches = len(batches)
 
         for batch_index, batch in enumerate(batches, start=1):
-            context = translated_segments[-self.settings.translation_context_segments :]
+            self.ensure_job_active(job_id)
+            count = self.settings.translation_context_segments
+            context = translated_segments[-count:] if count else []
             processed_before = len(translated_segments)
             self.repo.update_stage(
                 job_id,
@@ -481,6 +481,8 @@ class JobRunner:
                 )
                 raise
 
+            self.ensure_job_active(job_id)
+            validate_items(result.items, batch)
             batch_results.append(result)
             source_by_id = {segment.index: segment for segment in batch}
             for item in result.items:
@@ -507,64 +509,26 @@ class JobRunner:
             return 0
         return min(100, max(0, int(processed / total * 100)))
 
-    async def process_subtitles(self, job_id: UUID, srt_path: Path) -> dict[str, str]:
+    async def process_subtitles(
+        self, job_id: UUID, srt_path: Path, *, force_translation: bool = False
+    ) -> dict[str, str]:
         job_dir = self.data_dir / "jobs" / str(job_id)
-        job = self.repo.get_job(job_id)
-        existing_outputs = self.existing_subtitle_outputs(job_dir, job.config)
-        if existing_outputs is not None:
-            self.repo.update_stage(
-                job_id,
-                StageName.MERGE,
-                StageStatus.COMPLETED if job.config.merge_settings.enabled else StageStatus.SKIPPED,
-                detail="Using existing merged subtitles"
-                if job.config.merge_settings.enabled
-                else "Merge disabled",
-                percent=100,
-            )
-            self.repo.update_stage(
-                job_id,
-                StageName.TRANSLATION,
-                StageStatus.COMPLETED if job.config.enable_translation else StageStatus.SKIPPED,
-                detail="Using existing translation"
-                if job.config.enable_translation
-                else "Translation disabled",
-                percent=100,
-            )
-            return existing_outputs
-
-        source_segments = parse_srt(srt_path.read_text(encoding="utf-8"))
-        segments = (
-            merge_segments(source_segments, job.config.merge_settings)
-            if job.config.merge_settings.enabled
-            else source_segments
+        config = self.repo.get_job(job_id).config
+        self.ensure_job_active(job_id)
+        self.repo.update_stage(job_id, StageName.MERGE, StageStatus.RUNNING)
+        source = read_track(srt_path)
+        merge = config.merge_settings.enabled
+        segments = merge_segments(source, config.merge_settings) if merge else source
+        self.repo.update_stage(
+            job_id,
+            StageName.MERGE,
+            StageStatus.COMPLETED if merge else StageStatus.SKIPPED,
+            detail=f"Merged {len(source)} segments into {len(segments)}"
+            if merge
+            else "Merge disabled",
+            percent=100,
         )
-
-        outputs: dict[str, str] = {}
-        if job.config.merge_settings.enabled:
-            self.repo.update_stage(job_id, StageName.MERGE, StageStatus.RUNNING, detail="Merging subtitles")
-            if wants_format(job.config, OutputFormat.SRT):
-                merged_path = job_dir / "merged.srt"
-                merged_path.write_text(format_srt(segments), encoding="utf-8")
-                outputs["merged_srt"] = str(merged_path)
-            self.repo.update_stage(
-                job_id,
-                StageName.MERGE,
-                StageStatus.COMPLETED,
-                detail=f"Merged {len(source_segments)} segments into {len(segments)}",
-                percent=100,
-                processed=len(segments),
-                total=len(segments),
-            )
-        else:
-            self.repo.update_stage(
-                job_id,
-                StageName.MERGE,
-                StageStatus.SKIPPED,
-                detail="Merge disabled",
-                percent=100,
-            )
-
-        if not job.config.enable_translation:
+        if not config.enable_translation:
             self.repo.update_stage(
                 job_id,
                 StageName.TRANSLATION,
@@ -572,7 +536,7 @@ class JobRunner:
                 detail="Translation disabled",
                 percent=100,
             )
-            return outputs
+            return render_subtitles(job_dir, config, segments, [])
 
         self.repo.update_stage(
             job_id,
@@ -583,29 +547,45 @@ class JobRunner:
             total=len(segments),
             percent=0,
         )
-        translated_items = await self.translate_segments(
-            job_id=job_id,
-            segments=segments,
-            job_config=job.config,
-        )
-        translated = {item.id: item.text for item in translated_items}
-        translated_segments = [
-            segment.model_copy(update={"text": translated[segment.index]}) for segment in segments
-        ]
-        if wants_format(job.config, OutputFormat.SRT):
-            translation_path = job_dir / "translation.srt"
-            translation_path.write_text(format_srt(translated_segments), encoding="utf-8")
-            outputs["translation_srt"] = str(translation_path)
-        outputs.update(
-            self.write_bilingual_outputs(job_dir, segments, translated_segments, job.config)
-        )
+        cached = job_dir / "translation.srt"
+        translated = []
+        if not force_translation and cached.is_file():
+            try:
+                existing = read_track(cached)
+                if len(existing) == len(segments) and all(
+                    (a.start_ms, a.end_ms) == (b.start_ms, b.end_ms)
+                    for a, b in zip(segments, existing)
+                ):
+                    translated = existing
+            except ValueError:
+                pass
+        reused = bool(translated)
+        if not reused:
+            items = await self.translate_segments(
+                job_id=job_id, segments=segments, job_config=config
+            )
+            translated = [
+                cue.model_copy(
+                    update={
+                        "text": "\n".join(
+                            line.strip() for line in item.text.splitlines() if line.strip()
+                        )
+                    }
+                )
+                for cue, item in zip(segments, items, strict=True)
+            ]
+        self.ensure_job_active(job_id)
+        outputs = render_subtitles(job_dir, config, segments, translated)
+        outputs.update(self.write_bilingual_outputs(job_dir, segments, translated, config))
         self.repo.update_stage(
             job_id,
             StageName.TRANSLATION,
             StageStatus.COMPLETED,
-            detail=f"Translated {len(translated_segments)} segments",
+            detail="Using existing translation"
+            if reused
+            else f"Translated {len(segments)} segments",
             percent=100,
-            processed=len(translated_segments),
+            processed=len(segments),
             total=len(segments),
         )
         return outputs
@@ -617,7 +597,8 @@ class JobRunner:
             raise ValueError("Translation is disabled for this job")
         try:
             self.ensure_job_active(job_id)
-            self.repo.update_status(job_id, JobStatus.RUNNING)
+            if self.repo.get_job(job_id).status != JobStatus.RUNNING:
+                self.repo.update_status(job_id, JobStatus.RUNNING)
             self.repo.update_stage(job_id, StageName.UPLOAD, StageStatus.COMPLETED, percent=100)
             self.repo.update_stage(
                 job_id,
@@ -641,10 +622,13 @@ class JobRunner:
                 percent=100,
             )
             srt_path = self.resolve_subtitle_source(job_dir, job.config)
-            outputs = await self.process_subtitles(job_id, srt_path)
-            merged_outputs = dict(self.repo.get_job(job_id).outputs)
+            outputs = await self.process_subtitles(job_id, srt_path, force_translation=True)
+            merged_outputs = collect_transcript_outputs(job_dir, job.config)
+            merged_outputs.update(self.repo.get_job(job_id).outputs)
             merged_outputs.update(outputs)
-            self.repo.update_stage(job_id, StageName.EXPORT, StageStatus.RUNNING, detail="Exporting outputs")
+            self.repo.update_stage(
+                job_id, StageName.EXPORT, StageStatus.RUNNING, detail="Exporting outputs"
+            )
             merged_outputs = self.finalize_outputs(job_id, merged_outputs)
             self.repo.set_outputs(job_id, merged_outputs)
             self.repo.update_stage(job_id, StageName.EXPORT, StageStatus.COMPLETED, percent=100)
@@ -656,12 +640,10 @@ class JobRunner:
     async def run_srt_job(self, job_id: UUID) -> None:
         job_dir = self.data_dir / "jobs" / str(job_id)
         source_path = job_dir / "source.srt"
-        job = self.repo.get_job(job_id)
-        if not job.config.merge_settings.enabled and not job.config.enable_translation:
-            raise ValueError("Enable subtitle merge and/or translation for SRT jobs")
         try:
             self.ensure_job_active(job_id)
-            self.repo.update_status(job_id, JobStatus.RUNNING)
+            if self.repo.get_job(job_id).status != JobStatus.RUNNING:
+                self.repo.update_status(job_id, JobStatus.RUNNING)
             self.repo.update_stage(job_id, StageName.UPLOAD, StageStatus.COMPLETED, percent=100)
             self.repo.update_stage(
                 job_id,
@@ -685,7 +667,9 @@ class JobRunner:
                 percent=100,
             )
             outputs = await self.process_subtitles(job_id, source_path)
-            self.repo.update_stage(job_id, StageName.EXPORT, StageStatus.RUNNING, detail="Exporting outputs")
+            self.repo.update_stage(
+                job_id, StageName.EXPORT, StageStatus.RUNNING, detail="Exporting outputs"
+            )
             outputs = self.finalize_outputs(job_id, outputs)
             self.repo.set_outputs(job_id, outputs)
             self.repo.update_stage(job_id, StageName.EXPORT, StageStatus.COMPLETED, percent=100)
@@ -699,7 +683,8 @@ class JobRunner:
         job = self.repo.get_job(job_id)
         try:
             self.ensure_job_active(job_id)
-            self.repo.update_status(job_id, JobStatus.RUNNING)
+            if self.repo.get_job(job_id).status != JobStatus.RUNNING:
+                self.repo.update_status(job_id, JobStatus.RUNNING)
             if job.config.media_source == MediaSource.UPLOAD:
                 self.repo.update_stage(job_id, StageName.UPLOAD, StageStatus.COMPLETED, percent=100)
             else:
@@ -736,6 +721,7 @@ class JobRunner:
                 media_duration_seconds = probe_media_duration_seconds(transcription_source)
                 with self.estimated_transcription_progress(job_id, media_duration_seconds):
                     transcript_path = self.transcribe_video(job_id, transcription_source)
+                self.ensure_job_active(job_id)
                 self.repo.update_stage(
                     job_id,
                     StageName.TRANSCRIPTION,
@@ -746,6 +732,8 @@ class JobRunner:
             outputs = collect_transcript_outputs(job_dir, job.config)
             outputs.update(download_outputs)
             outputs.update(mux_outputs)
+            if outputs:
+                self.repo.set_outputs(job_id, {**self.repo.get_job(job_id).outputs, **outputs})
             job = self.repo.get_job(job_id)
             if job.config.merge_settings.enabled or job.config.enable_translation:
                 outputs.update(await self.process_subtitles(job_id, transcript_path))
@@ -764,7 +752,9 @@ class JobRunner:
                     detail="Translation disabled",
                     percent=100,
                 )
-            self.repo.update_stage(job_id, StageName.EXPORT, StageStatus.RUNNING, detail="Exporting outputs")
+            self.repo.update_stage(
+                job_id, StageName.EXPORT, StageStatus.RUNNING, detail="Exporting outputs"
+            )
             outputs = self.finalize_outputs(job_id, outputs)
             self.repo.set_outputs(job_id, outputs)
             self.repo.update_stage(job_id, StageName.EXPORT, StageStatus.COMPLETED, percent=100)

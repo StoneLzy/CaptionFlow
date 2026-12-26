@@ -1,5 +1,8 @@
 import asyncio
 import logging
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
@@ -7,6 +10,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import ValidationError
 
 from app.core.config import get_settings
+from app.jobs.captions import preview
 from app.jobs.failure import mark_job_failure
 from app.jobs.folder_opener import open_folder
 from app.jobs.repository import JobRepository
@@ -68,6 +72,52 @@ def _job_or_404(job_id: UUID) -> JobDetail:
         raise HTTPException(status_code=404, detail="Job not found") from exc
 
 
+# WhisperKit jobs share one local runtime. Waiting tasks must not consume the
+# FastAPI thread pool, otherwise long queues also block status and cancel requests.
+_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="captionflow")
+_guard = Lock()
+_pending: dict[UUID, object] = {}
+_active: set[UUID] = set()
+
+
+def _process(job_id: UUID, token: object, execute: Callable[[UUID], None]) -> None:
+    with _guard:
+        if _pending.get(job_id) is not token:
+            return
+        del _pending[job_id]
+        _active.add(job_id)
+    try:
+        execute(job_id)
+    finally:
+        with _guard:
+            _active.discard(job_id)
+
+
+async def _dispatch(job_id: UUID, token: object, execute: Callable[[UUID], None]) -> None:
+    await asyncio.get_running_loop().run_in_executor(_worker, _process, job_id, token, execute)
+
+
+def _enqueue(job_id: UUID, tasks: BackgroundTasks, execute: Callable[[UUID], None]) -> JobSummary:
+    with _guard:
+        job = _job_or_404(job_id)
+        if job_id in _active or job.status == JobStatus.RUNNING:
+            raise HTTPException(status_code=409, detail="Job is still running or stopping")
+        token = object()
+        queued = get_repo().reset_job_for_run(job_id, keep_outputs=True)
+        _pending[job_id] = token
+        tasks.add_task(_dispatch, job_id, token, execute)
+        return queued
+
+
+@router.get("/{job_id}/captions")
+def read_captions(job_id: UUID) -> list[dict]:
+    _job_or_404(job_id)
+    try:
+        return preview(get_settings().data_dir / "jobs" / str(job_id))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Cannot read subtitle track") from exc
+
+
 @router.get("")
 def list_jobs() -> list[JobSummary]:
     return get_repo().list_jobs()
@@ -91,32 +141,21 @@ def rename_job(job_id: UUID, payload: JobRename) -> JobSummary:
 def delete_job(job_id: UUID) -> None:
     settings = get_settings()
     repo = get_repo()
-    job = _job_or_404(job_id)
-    if job.status == JobStatus.RUNNING:
-        raise HTTPException(status_code=409, detail="Cannot delete a running job; cancel it first")
-    try:
+    with _guard:
+        job = _job_or_404(job_id)
+        if job.status == JobStatus.RUNNING or job_id in _active:
+            raise HTTPException(status_code=409, detail="Job is still running or stopping")
         repo.delete_job(job_id, data_dir=settings.data_dir)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail="Job not found") from exc
 
 
 @router.post("/{job_id}/run")
 async def run_job(job_id: UUID, background_tasks: BackgroundTasks) -> JobSummary:
-    repo = get_repo()
-    job = _job_or_404(job_id)
-    if job.status == JobStatus.RUNNING:
-        raise HTTPException(status_code=409, detail="Job is already running")
-    queued_job = repo.update_status(job_id, JobStatus.RUNNING)
-    background_tasks.add_task(execute_job, job_id)
-    return queued_job
+    return _enqueue(job_id, background_tasks, execute_job)
 
 
 @router.post("/{job_id}/translate")
 async def translate_job(job_id: UUID, background_tasks: BackgroundTasks) -> JobSummary:
-    repo = get_repo()
     job = _job_or_404(job_id)
-    if job.status == JobStatus.RUNNING:
-        raise HTTPException(status_code=409, detail="Job is already running")
     if not job.config.enable_translation:
         raise HTTPException(status_code=400, detail="Translation is disabled for this job")
     settings = get_settings()
@@ -125,9 +164,7 @@ async def translate_job(job_id: UUID, background_tasks: BackgroundTasks) -> JobS
         service.resolve_subtitle_source_for_job(job_id, settings)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    queued_job = repo.update_status(job_id, JobStatus.RUNNING)
-    background_tasks.add_task(execute_translate_job, job_id)
-    return queued_job
+    return _enqueue(job_id, background_tasks, execute_translate_job)
 
 
 @router.post("/{job_id}/cancel")
@@ -135,7 +172,9 @@ def cancel_job(job_id: UUID) -> JobSummary:
     job = _job_or_404(job_id)
     if job.status != JobStatus.RUNNING:
         raise HTTPException(status_code=409, detail="Only running jobs can be cancelled")
-    return get_repo().cancel_job(job_id)
+    with _guard:
+        _pending.pop(job_id, None)
+        return get_repo().cancel_job(job_id)
 
 
 @router.get("/{job_id}/outputs/{output_key}/download")

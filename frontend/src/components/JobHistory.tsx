@@ -2,20 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import {
   Ban,
   CheckCircle2,
-  ChevronRight,
-  CircleDashed,
   Clock3,
-  FileVideo2,
-  Folder,
-  History,
   Inbox,
+  ListFilter,
   LoaderCircle,
-  TriangleAlert,
+  Search,
   XCircle,
-  type LucideIcon,
 } from "lucide-react";
-
-import type { JobStatus, JobSummary } from "../types";
+import { localDate, percent, queued, type JobSummary } from "../types";
 import type { Translations } from "../i18n";
 
 interface Props {
@@ -23,154 +17,106 @@ interface Props {
   selectedJobId: string | null;
   onSelectJob: (jobId: string) => void;
   t: Translations;
-  loading?: boolean;
-  loadError?: string | null;
+  loading: boolean;
+  loadError: string | null;
+  reload: () => void;
 }
 
-function jobPercent(job: JobSummary): number | null {
-  if (job.status === "completed") {
-    return 100;
-  }
-  if (job.progress.length === 0) {
-    return null;
-  }
-  const totalPercent = job.progress.reduce((sum, stage) => {
-    if (typeof stage.percent === "number") {
-      return sum + stage.percent;
-    }
-    if (stage.status === "completed" || stage.status === "skipped") {
-      return sum + 100;
-    }
-    return sum;
-  }, 0);
-  return Math.round(totalPercent / job.progress.length);
-}
-
-const JOB_STATUS_ICONS: Record<JobStatus, LucideIcon> = {
+const icons = {
   created: Clock3,
   running: LoaderCircle,
   completed: CheckCircle2,
   failed: XCircle,
   cancelled: Ban,
 };
-
-export function JobHistory({ jobs, selectedJobId, onSelectJob, t, loading, loadError }: Props) {
-  const selectedRowRef = useRef<HTMLButtonElement>(null);
-  const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
-
+export function JobHistory({ jobs, selectedJobId, onSelectJob, t, loading, loadError, reload }: Props) {
+  const [query, search] = useState("");
+  const [filter, setFilter] = useState("");
+  const selected = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    selectedRowRef.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    selected.current?.scrollIntoView?.({ block: "nearest" });
   }, [selectedJobId]);
-
-  useEffect(() => {
-    if (selectedJobId) {
-      setExpandedJobId(selectedJobId);
-    }
-  }, [selectedJobId]);
-
-  function handleRowClick(jobId: string) {
-    if (selectedJobId === jobId) {
-      setExpandedJobId((current) => (current === jobId ? null : jobId));
-      return;
-    }
-    onSelectJob(jobId);
-    setExpandedJobId(jobId);
-  }
-
+  const filtered = jobs.filter(
+    (job) =>
+      (!filter || job.status === filter) &&
+      job.filename.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
+  );
   return (
-    <aside className="history">
-      <div className="panel-heading history-heading">
-        <div className="history-heading-copy">
-          <span className="history-heading-icon" aria-hidden="true">
-            <History size={18} strokeWidth={2} />
-          </span>
-          <h2>{t.historyTitle}</h2>
-        </div>
-        <span className="history-count">{t.historyCount(jobs.length)}</span>
+    <section className="history">
+      <header>
+        <strong>{t.zh ? "任务历史" : "History"}</strong>
+        <small>{jobs.length}</small>
+        <label className={filter ? "filter active" : "filter"} title={t.status}>
+          <ListFilter size={16} />
+          <select aria-label={t.status} value={filter} onChange={(e) => setFilter(e.target.value)}>
+            <option value="">{t.zh ? "全部状态" : "All statuses"}</option>
+            {Object.entries(t.jobStatusLabels).map(([key, value]) => (
+              <option key={key} value={key}>
+                {value}
+              </option>
+            ))}
+          </select>
+        </label>
+      </header>
+      <div className="search">
+        <Search size={15} />
+        <input
+          type="search"
+          placeholder={t.zh ? "搜索任务" : "Search jobs"}
+          aria-label={t.zh ? "搜索任务" : "Search jobs"}
+          value={query}
+          onChange={(e) => search(e.target.value)}
+        />
       </div>
+      {filter && (
+        <button className="link-btn" onClick={() => setFilter("")}>
+          {t.jobStatusLabels[filter as JobSummary["status"]]} ×
+        </button>
+      )}
       {loading ? (
-        <p className="history-state history-loading">
-          <LoaderCircle className="history-state-icon is-spinning" size={17} aria-hidden="true" />
-          <span>{t.loadingJobs}</span>
+        <p>{t.loadingJobs}</p>
+      ) : loadError ? (
+        <p className="form-error" role="alert">
+          {loadError}{" "}
+          <button className="link-btn" onClick={reload}>
+            {t.zh ? "重试" : "Retry"}
+          </button>
         </p>
-      ) : null}
-      {loadError ? (
-        <p className="form-error history-state history-error" role="alert">
-          <TriangleAlert className="history-state-icon" size={17} aria-hidden="true" />
-          <span>{loadError}</span>
-        </p>
-      ) : null}
-      {!loading && !loadError && jobs.length === 0 ? (
-        <div className="history-empty">
-          <span className="history-empty-icon" aria-hidden="true">
-            <Inbox size={24} strokeWidth={1.8} />
-          </span>
-          <p>{t.noJobs}</p>
+      ) : !filtered.length ? (
+        <div className="no-jobs">
+          <Inbox size={26} />
+          {jobs.length ? (t.zh ? "没有匹配的任务" : "No matching jobs") : t.noJobs}
         </div>
       ) : null}
-      {jobs.length > 0 ? <p className="history-hint">{t.historyExpandHint}</p> : null}
-      <div className="history-list" role="list">
-        {jobs.map((job) => {
-          const isExpanded = expandedJobId === job.id;
-          const percent = jobPercent(job);
-          const StatusIcon = JOB_STATUS_ICONS[job.status] ?? CircleDashed;
+      <div className="rows">
+        {filtered.map((job) => {
+          const waiting = queued(job);
+          const Icon = waiting ? Clock3 : icons[job.status];
+          const active = selectedJobId === job.id;
+          const running = job.status === "running" && !waiting;
           return (
-            <div className="history-list-item" role="listitem" key={job.id}>
-              <button
-                className={`job-row status-${job.status}${selectedJobId === job.id ? " selected" : ""}${isExpanded ? " expanded" : ""}`}
-                ref={selectedJobId === job.id ? selectedRowRef : undefined}
-                type="button"
-                aria-current={selectedJobId === job.id ? "true" : undefined}
-                aria-expanded={isExpanded}
-                onClick={() => handleRowClick(job.id)}
-              >
-                <span className="job-row-summary">
-                  <span className={`job-row-icon status-${job.status}`} aria-hidden="true">
-                    <FileVideo2 size={17} strokeWidth={1.9} />
-                  </span>
-                  <span className="job-row-copy">
-                    <span
-                      className={`job-row-title${isExpanded ? " expanded" : ""}`}
-                      title={isExpanded ? undefined : job.filename}
-                    >
-                      {job.filename}
-                    </span>
-                    <span className="job-row-meta">
-                      <span className={`job-status-badge status-${job.status}`}>
-                        <StatusIcon
-                          className={job.status === "running" ? "is-spinning" : undefined}
-                          size={12}
-                          strokeWidth={2.2}
-                          aria-hidden="true"
-                        />
-                        <span>{t.jobStatusLabels[job.status]}</span>
-                      </span>
-                      {percent != null ? <span className="job-row-percent">{percent}%</span> : null}
-                    </span>
-                  </span>
-                  <ChevronRight
-                    className={`job-row-chevron${isExpanded ? " expanded" : ""}`}
-                    size={15}
-                    strokeWidth={2.2}
-                    aria-hidden="true"
-                  />
+            <button
+              type="button"
+              key={job.id}
+              ref={active ? selected : null}
+              className={"job-row" + (active ? " selected" : "")}
+              aria-current={active ? "page" : undefined}
+              title={job.filename}
+              onClick={() => onSelectJob(job.id)}
+            >
+              <b>{job.filename}</b>
+              <span>
+                <span className={"status-" + job.status}>
+                  <Icon size={13} className={running ? "is-spinning" : ""} />
+                  {waiting ? (t.zh ? "排队中" : "Queued") : t.jobStatusLabels[job.status]}{" "}
+                  {running ? percent(job) + "%" : ""}
                 </span>
-                {isExpanded && job.output_directory ? (
-                  <span className="job-row-path" title={job.output_directory}>
-                    <Folder size={13} strokeWidth={2} aria-hidden="true" />
-                    <span>{t.outputDirectoryLabel}: {job.output_directory}</span>
-                  </span>
-                ) : null}
-                {percent != null ? (
-                  <span className="mini-progress" aria-hidden="true">
-                    <span style={{ width: `${percent}%` }} />
-                  </span>
-                ) : null}
-              </button>
-            </div>
+                <time>{localDate(job.created_at, t.zh)}</time>
+              </span>
+            </button>
           );
         })}
       </div>
-    </aside>
+    </section>
   );
 }

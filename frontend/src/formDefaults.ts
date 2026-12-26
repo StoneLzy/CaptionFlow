@@ -13,11 +13,8 @@ export interface WorkbenchDefaults {
   maxChars: string;
   maxGapMs: string;
   protectSentenceEndings: boolean;
-  providerBaseUrl: string;
-  providerModel: string;
   systemPrompt: string;
   terminology: string;
-  trackMuxEnabled: boolean;
   transcribeFrom: string;
   useShortest: boolean;
   ytdlpPreset: string;
@@ -38,10 +35,19 @@ export function loadWorkbenchDefaults(): Partial<WorkbenchDefaults> {
 }
 
 export function saveWorkbenchDefaults(defaults: WorkbenchDefaults): void {
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(defaults));
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(defaults));
+  } catch {
+    /* Storage is optional. */
+  }
 }
 
 export const OUTPUT_LABELS: Record<string, { zh: string; en: string }> = {
+  source_srt: { zh: "原始字幕", en: "Source SRT" },
+  source_txt: { zh: "字幕文本", en: "Subtitle text" },
+  source_md: { zh: "字幕 Markdown", en: "Subtitle Markdown" },
+  subtitles_json: { zh: "字幕 JSON", en: "Subtitles JSON" },
+  bilingual_srt: { zh: "双语字幕", en: "Bilingual SRT" },
   transcript_srt: { zh: "转写字幕 SRT", en: "Transcript SRT" },
   transcript_txt: { zh: "转写 TXT", en: "Transcript TXT" },
   transcript_md: { zh: "转写 Markdown", en: "Transcript Markdown" },

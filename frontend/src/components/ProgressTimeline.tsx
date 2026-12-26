@@ -68,6 +68,16 @@ function stageDetail(stage: StageProgress, t: Translations): string {
   if (batchMatch) {
     return t.translationBatchDetail(Number(batchMatch[1]), Number(batchMatch[2]));
   }
+  if (t.zh) {
+    const messages: Record<string, string> = {
+      "Transcribing audio": "正在本机转写 · 进度为估算值",
+      "Downloading media": "正在下载媒体",
+      "Muxing video and audio tracks": "正在合成音轨",
+      "Exporting outputs": "正在导出文件",
+      "Merging subtitles": "正在合并字幕",
+    };
+    return messages[stage.detail] ?? stage.detail;
+  }
   return stage.detail;
 }
 
@@ -103,7 +113,12 @@ export function ProgressTimeline({ stages, t }: Props) {
                 </div>
               </div>
               {percent != null ? (
-                <div className="stage-progress" aria-hidden="true">
+                <div
+                  className="stage-progress"
+                  role="progressbar"
+                  aria-label={t.stageLabels[stage.name]}
+                  aria-valuenow={percent}
+                >
                   <span style={{ width: `${percent}%` }} />
                 </div>
               ) : null}
@@ -111,9 +126,7 @@ export function ProgressTimeline({ stages, t }: Props) {
                 <div className="stage-supporting-copy">
                   {detail ? <p className="stage-detail">{detail}</p> : null}
                   {stage.processed != null && stage.total != null ? (
-                    <span className="stage-count">
-                      {t.stageCount(stage.processed, stage.total)}
-                    </span>
+                    <span className="stage-count">{t.stageCount(stage.processed, stage.total)}</span>
                   ) : null}
                 </div>
               ) : null}

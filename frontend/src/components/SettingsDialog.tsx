@@ -1,11 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 
-import {
-  fetchSettings,
-  testProviderSettings,
-  updateSettings,
-  type AppSettings,
-} from "../api/client";
+import { fetchSettings, testProviderSettings, updateSettings, type AppSettings } from "../api/client";
 import type { Translations } from "../i18n";
 
 interface Props {
@@ -57,6 +52,7 @@ export function SettingsDialog({ open, onClose, onSaved, t }: Props) {
       return;
     }
     setLoading(true);
+    setSettings(null);
     setError(null);
     setMessage(null);
     fetchSettings()
@@ -71,15 +67,26 @@ export function SettingsDialog({ open, onClose, onSaved, t }: Props) {
         setClearProviderApiKey(false);
       })
       .catch((fetchError) => {
-        setError(
-          fetchError instanceof Error ? fetchError.message : t.settingsLoadError,
-        );
+        setError(fetchError instanceof Error ? fetchError.message : t.settingsLoadError);
       })
       .finally(() => setLoading(false));
   }, [open, t.settingsLoadError]);
 
   async function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (
+      settings?.provider_api_key_storage === "keychain" &&
+      providerBaseUrl.trim().replace(/\/+$/, "") !== settings.provider_base_url.replace(/\/+$/, "") &&
+      !providerApiKey.trim() &&
+      !clearProviderApiKey
+    ) {
+      setError(
+        t.zh
+          ? "更换服务地址时请填写新密钥，或勾选清除已保存的密钥。"
+          : "Enter a new API key or clear the stored key when changing provider.",
+      );
+      return;
+    }
     setSaving(true);
     setError(null);
     setMessage(null);
@@ -87,13 +94,15 @@ export function SettingsDialog({ open, onClose, onSaved, t }: Props) {
       const next = await updateSettings({
         provider_base_url: providerBaseUrl,
         provider_model: providerModel,
-        ...(providerApiKey.trim()
-          ? { provider_api_key: providerApiKey.trim() }
-          : {}),
+        ...(providerApiKey.trim() ? { provider_api_key: providerApiKey.trim() } : {}),
         clear_provider_api_key: clearProviderApiKey,
-        whisperkit_executable_path: whisperKitExecutablePath,
-        whisperkit_model: whisperKitModel,
-        whisperkit_model_path: whisperKitModelPath,
+        ...(whisperKitExecutablePath !== settings?.whisperkit_executable_path
+          ? { whisperkit_executable_path: whisperKitExecutablePath }
+          : {}),
+        ...(whisperKitModel !== settings?.whisperkit_model ? { whisperkit_model: whisperKitModel } : {}),
+        ...(whisperKitModelPath !== settings?.whisperkit_model_path
+          ? { whisperkit_model_path: whisperKitModelPath }
+          : {}),
         onboarding_completed: true,
       });
       setSettings(next);
@@ -102,9 +111,7 @@ export function SettingsDialog({ open, onClose, onSaved, t }: Props) {
       setMessage(t.settingsSaved);
       onSaved(next);
     } catch (saveError) {
-      setError(
-        saveError instanceof Error ? saveError.message : t.settingsSaveError,
-      );
+      setError(saveError instanceof Error ? saveError.message : t.settingsSaveError);
     } finally {
       setSaving(false);
     }
@@ -122,16 +129,13 @@ export function SettingsDialog({ open, onClose, onSaved, t }: Props) {
       });
       setMessage(t.providerConnectionOk);
     } catch (testError) {
-      setError(
-        testError instanceof Error ? testError.message : t.providerConnectionError,
-      );
+      setError(testError instanceof Error ? testError.message : t.providerConnectionError);
     } finally {
       setTesting(false);
     }
   }
 
-  const runtimeReady =
-    settings?.whisperkit_executable_ready && settings.whisperkit_model_ready;
+  const runtimeReady = settings?.whisperkit_executable_ready && settings.whisperkit_model_ready;
 
   return (
     <dialog
@@ -147,9 +151,7 @@ export function SettingsDialog({ open, onClose, onSaved, t }: Props) {
       <form className="settings-dialog-body" onSubmit={handleSave}>
         <header className="about-dialog-header">
           <div>
-            <p className="panel-eyebrow">
-              {settings?.onboarding_completed ? t.settings : t.firstRun}
-            </p>
+            {settings && !settings.onboarding_completed && <p className="panel-eyebrow">{t.firstRun}</p>}
             <h2 id="settings-dialog-title">{t.settingsTitle}</h2>
           </div>
           <button
@@ -163,9 +165,7 @@ export function SettingsDialog({ open, onClose, onSaved, t }: Props) {
         </header>
 
         <p className="settings-intro">
-          {settings?.onboarding_completed
-            ? t.settingsDescription
-            : t.firstRunDescription}
+          {settings?.onboarding_completed ? t.settingsDescription : t.firstRunDescription}
         </p>
 
         {loading ? <p>{t.settingsLoading}</p> : null}
@@ -181,44 +181,42 @@ export function SettingsDialog({ open, onClose, onSaved, t }: Props) {
                   {runtimeReady ? t.runtimeReady : t.runtimeNotReady}
                 </span>
               </div>
-              <label>
-                {t.whisperKitExecutablePath}
-                <input
-                  type="text"
-                  value={whisperKitExecutablePath}
-                  onChange={(event) =>
-                    setWhisperKitExecutablePath(event.target.value)
-                  }
-                />
-              </label>
-              <label>
-                {t.whisperKitModel}
-                <input
-                  type="text"
-                  value={whisperKitModel}
-                  onChange={(event) => setWhisperKitModel(event.target.value)}
-                />
-              </label>
-              <label>
-                {t.whisperKitModelPath}
-                <input
-                  type="text"
-                  value={whisperKitModelPath}
-                  onChange={(event) => setWhisperKitModelPath(event.target.value)}
-                />
-              </label>
-              {!runtimeReady ? (
-                <p className="settings-warning">{t.whisperKitSetupHint}</p>
-              ) : null}
+              <details className="runtime-fields" open={!runtimeReady}>
+                <summary>{t.zh ? "运行时路径与模型" : "Runtime paths and model"}</summary>
+                <label>
+                  {t.whisperKitExecutablePath}
+                  <input
+                    type="text"
+                    value={whisperKitExecutablePath}
+                    onChange={(event) => setWhisperKitExecutablePath(event.target.value)}
+                  />
+                </label>
+                <label>
+                  {t.whisperKitModel}
+                  <input
+                    type="text"
+                    value={whisperKitModel}
+                    onChange={(event) => setWhisperKitModel(event.target.value)}
+                  />
+                </label>
+                <label>
+                  {t.whisperKitModelPath}
+                  <input
+                    type="text"
+                    value={whisperKitModelPath}
+                    onChange={(event) => setWhisperKitModelPath(event.target.value)}
+                  />
+                </label>
+              </details>
+              {!runtimeReady ? <p className="settings-warning">{t.whisperKitSetupHint}</p> : null}
             </section>
 
-            <section className="settings-section">
-              <div className="settings-section-heading">
-                <div>
-                  <h3>{t.providerSettings}</h3>
-                  <p>{t.providerOptionalHint}</p>
-                </div>
-              </div>
+            <details className="settings-section provider" open={settings.onboarding_completed}>
+              <summary>
+                {t.zh ? "翻译服务" : "Translation service"}
+                <small>{t.zh ? "可选" : "Optional"}</small>
+              </summary>
+              <p>{t.providerOptionalHint}</p>
               <label>
                 {t.providerBaseUrl}
                 <input
@@ -259,9 +257,7 @@ export function SettingsDialog({ open, onClose, onSaved, t }: Props) {
                   <input
                     type="checkbox"
                     checked={clearProviderApiKey}
-                    onChange={(event) =>
-                      setClearProviderApiKey(event.target.checked)
-                    }
+                    onChange={(event) => setClearProviderApiKey(event.target.checked)}
                   />
                   {t.clearProviderApiKey}
                 </label>
@@ -269,31 +265,44 @@ export function SettingsDialog({ open, onClose, onSaved, t }: Props) {
               <button
                 className="secondary-button"
                 type="button"
-                disabled={
-                  testing || !providerBaseUrl.trim() || !providerModel.trim()
-                }
+                disabled={testing || !providerBaseUrl.trim() || !providerModel.trim()}
                 onClick={() => void handleTestProvider()}
               >
                 {testing ? t.testingProvider : t.testProvider}
               </button>
-            </section>
+            </details>
 
-            <section className="settings-paths">
-              <p>{t.applicationData}: {settings.data_dir}</p>
-              <p>{t.applicationModels}: {settings.models_dir}</p>
-              <p>{t.applicationLogs}: {settings.logs_dir}</p>
-            </section>
+            <details className="settings-paths">
+              <summary>{t.zh ? "本地数据位置" : "Local data paths"}</summary>
+              <p>
+                {t.applicationData}: {settings.data_dir}
+              </p>
+              <p>
+                {t.applicationModels}: {settings.models_dir}
+              </p>
+              <p>
+                {t.applicationLogs}: {settings.logs_dir}
+              </p>
+            </details>
           </>
         ) : null}
 
-        {error ? <p className="form-error" role="alert">{error}</p> : null}
-        {message ? <p className="settings-success" role="status">{message}</p> : null}
+        {error ? (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        ) : null}
+        {message ? (
+          <p className="settings-success" role="status">
+            {message}
+          </p>
+        ) : null}
 
         <div className="settings-actions">
           <button className="secondary-button" type="button" onClick={onClose}>
             {t.closeSettings}
           </button>
-          <button className="primary-button" type="submit" disabled={saving || loading}>
+          <button className="primary-button" type="submit" disabled={saving || loading || !settings}>
             {saving ? t.savingSettings : t.saveSettings}
           </button>
         </div>

@@ -102,37 +102,26 @@ def _settings_payload(
         "faster_whisper_device": settings.faster_whisper_device,
         "faster_whisper_compute_type": settings.faster_whisper_compute_type,
         "faster_whisper_vad_filter": settings.faster_whisper_vad_filter,
-        "faster_whisper_min_silence_duration_ms": (
-            settings.faster_whisper_min_silence_duration_ms
-        ),
+        "faster_whisper_min_silence_duration_ms": (settings.faster_whisper_min_silence_duration_ms),
         "faster_whisper_word_timestamps": settings.faster_whisper_word_timestamps,
         "faster_whisper_beam_size": settings.faster_whisper_beam_size,
         "faster_whisper_cpu_threads": settings.faster_whisper_cpu_threads,
-        "whisperkit_executable_path": str(
-            executable or settings.whisperkit_executable_path
-        ),
+        "whisperkit_executable_path": str(executable or settings.whisperkit_executable_path),
         "whisperkit_executable_ready": executable is not None,
         "whisperkit_cli_workdir": str(settings.whisperkit_cli_workdir),
         "whisperkit_model": settings.whisperkit_model,
-        "whisperkit_model_path": str(
-            whisperkit_model_path or settings.whisperkit_model_path
-        ),
+        "whisperkit_model_path": str(whisperkit_model_path or settings.whisperkit_model_path),
         "whisperkit_model_ready": whisperkit_model_path is not None,
         "whisperkit_host": settings.whisperkit_host,
-        "whisperkit_startup_timeout_seconds": (
-            settings.whisperkit_startup_timeout_seconds
-        ),
-        "whisperkit_request_timeout_seconds": (
-            settings.whisperkit_request_timeout_seconds
-        ),
+        "whisperkit_startup_timeout_seconds": (settings.whisperkit_startup_timeout_seconds),
+        "whisperkit_request_timeout_seconds": (settings.whisperkit_request_timeout_seconds),
         "whisper_executable_path": settings.whisper_executable_path,
         "whisper_model_path": model_path,
         "whisper_timestamp_precision": settings.whisper_timestamp_precision.value,
         "whisper_dtw_preset": inferred_dtw,
         "provider_base_url": settings.provider_base_url,
         "provider_model": settings.provider_model,
-        "provider_api_key_configured": keychain_configured
-        or bool(settings.provider_api_key),
+        "provider_api_key_configured": keychain_configured or bool(settings.provider_api_key),
         "provider_api_key_storage": api_key_storage,
         "provider_timeout_seconds": settings.provider_timeout_seconds,
         "translation_batch_size": settings.translation_batch_size,
@@ -163,6 +152,18 @@ def update_settings(payload: SettingsUpdate) -> dict[str, object]:
         exclude={"provider_api_key", "clear_provider_api_key"},
     )
 
+    if (
+        payload.provider_base_url is not None
+        and payload.provider_base_url != settings.provider_base_url.rstrip("/")
+        and not (payload.provider_api_key or "").strip()
+        and not payload.clear_provider_api_key
+        and secret_store.read()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Enter a new API key or clear the saved key before switching provider",
+        )
+
     if "provider_api_key" in payload.model_fields_set:
         api_key = (payload.provider_api_key or "").strip()
         if api_key:
@@ -181,9 +182,9 @@ def update_settings(payload: SettingsUpdate) -> dict[str, object]:
 @router.post("/provider/test")
 async def test_provider(payload: ProviderTestRequest) -> dict[str, object]:
     settings = get_settings()
-    api_key = payload.api_key.strip() or resolve_provider_api_key(
-        settings.provider_api_key
-    )
+    if not payload.api_key.strip() and payload.base_url != settings.provider_base_url.rstrip("/"):
+        raise HTTPException(status_code=400, detail="Enter an API key to test a different provider")
+    api_key = payload.api_key.strip() or resolve_provider_api_key(settings.provider_api_key)
     if not api_key:
         raise HTTPException(status_code=400, detail="Provider API key is not configured")
     if not payload.model.strip():

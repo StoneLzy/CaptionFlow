@@ -17,7 +17,9 @@ def normalize_progress(progress: list[dict]) -> list[dict]:
             normalized.append(existing[stage.value])
         else:
             normalized.append(
-                StageProgress(name=stage, status=StageStatus.SKIPPED, detail="").model_dump(mode="json")
+                StageProgress(name=stage, status=StageStatus.SKIPPED, detail="").model_dump(
+                    mode="json"
+                )
             )
     return normalized
 
@@ -39,9 +41,11 @@ class JobRepository:
             id=UUID(record.id),
             filename=record.filename,
             status=JobStatus(record.status),
-            created_at=record.created_at,
-            updated_at=record.updated_at,
+            created_at=record.created_at.replace(tzinfo=timezone.utc),
+            updated_at=record.updated_at.replace(tzinfo=timezone.utc),
             output_directory=config.output_directory,
+            enable_translation=config.enable_translation,
+            target_language=config.target_language,
             progress=[StageProgress(**stage) for stage in normalize_progress(record.progress)],
             error_summary=record.error_summary,
             outputs=record.outputs or {},
@@ -100,7 +104,7 @@ class JobRepository:
         if job_dir.exists():
             shutil.rmtree(job_dir)
 
-    def reset_job_for_run(self, job_id: UUID) -> JobSummary:
+    def reset_job_for_run(self, job_id: UUID, *, keep_outputs: bool = False) -> JobSummary:
         with self.session_factory() as session:
             record = session.get(JobRecord, str(job_id))
             if record is None:
@@ -108,7 +112,8 @@ class JobRepository:
             record.status = JobStatus.RUNNING.value
             record.error_summary = None
             record.progress = initial_progress()
-            record.outputs = {}
+            if not keep_outputs:
+                record.outputs = {}
             record.updated_at = datetime.now(timezone.utc)
             session.commit()
             return self._to_summary(record)
@@ -152,6 +157,11 @@ class JobRepository:
             record = session.get(JobRecord, str(job_id))
             if record is None:
                 raise KeyError(str(job_id))
+            if record.status == JobStatus.CANCELLED and status in (
+                JobStatus.RUNNING,
+                JobStatus.COMPLETED,
+            ):
+                return self._to_summary(record)
             record.status = status.value
             if status == JobStatus.RUNNING:
                 record.error_summary = None
@@ -186,6 +196,8 @@ class JobRepository:
             if record is None:
                 raise KeyError(str(job_id))
 
+            if record.status == JobStatus.CANCELLED:
+                return self._to_summary(record)
             next_progress: list[dict] = []
             for stage_data in normalize_progress(record.progress):
                 stage = StageProgress(**stage_data)

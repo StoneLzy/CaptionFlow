@@ -4,10 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { App } from "../App";
 import type { JobSummary } from "../types";
 
-function settingsPayload(
-  asrBackend = "mlx_whisper",
-  onboardingCompleted = true,
-) {
+function settingsPayload(asrBackend = "mlx_whisper", onboardingCompleted = true) {
   return {
     onboarding_completed: onboardingCompleted,
     data_dir: "/tmp/app/Data",
@@ -172,7 +169,7 @@ test("defaults to Chinese workbench labels", async () => {
   render(<App />);
 
   expect(await screen.findByText("暂无任务。")).toBeInTheDocument();
-  expect(screen.getByLabelText("视频或 SRT 文件")).toBeInTheDocument();
+  expect(screen.getByLabelText("视频、音频或 SRT 文件")).toBeInTheDocument();
   expect(screen.getByLabelText("源语言")).toHaveValue("auto");
   expect(screen.getByLabelText("目标语言")).toHaveValue("zh-Hans");
   expect(screen.getByText("处理流程")).toBeInTheDocument();
@@ -191,7 +188,7 @@ test("switches the interface to English and persists the choice", async () => {
   await user.click(await screen.findByRole("button", { name: "EN" }));
 
   expect(screen.getByText("No jobs yet.")).toBeInTheDocument();
-  expect(screen.getByLabelText("Video or SRT file")).toBeInTheDocument();
+  expect(screen.getByLabelText("Video, audio or SRT file")).toBeInTheDocument();
   expect(localStorage.getItem("tm_ui_language")).toBe("en");
 });
 
@@ -223,7 +220,7 @@ test("shows completed transcript-only jobs as 100 percent", async () => {
 
   render(<App />);
 
-  expect(await screen.findByText("sample.mp4")).toBeInTheDocument();
+  expect(await screen.findByRole("heading", { name: "sample.mp4" })).toBeInTheDocument();
   expect(screen.getAllByText("100%").length).toBeGreaterThan(0);
   expect(screen.getAllByText("已跳过")).toHaveLength(2);
 });
@@ -246,13 +243,11 @@ test("shows whisperkit server model when configured", async () => {
   const user = userEvent.setup();
   render(<App />);
 
-  const input = await screen.findByLabelText("视频或 SRT 文件");
+  const input = await screen.findByLabelText("视频、音频或 SRT 文件");
   const file = new File(["video"], "sample.mp4", { type: "video/mp4" });
   await user.upload(input, file);
 
-  expect(
-    await screen.findByText("WhisperKit: large-v3-v20240930_626MB"),
-  ).toBeInTheDocument();
+  expect(await screen.findByText("WhisperKit: large-v3-v20240930_626MB")).toBeInTheDocument();
   expect(screen.queryByLabelText("时间戳精度")).not.toBeInTheDocument();
 });
 
@@ -274,16 +269,9 @@ test("saves application settings through the settings API", async () => {
 
   await user.click(await screen.findByRole("button", { name: "设置" }));
   const dialog = await screen.findByRole("dialog");
-  await user.clear(
-    within(dialog).getByLabelText("Provider 模型"),
-  );
-  await user.type(
-    within(dialog).getByLabelText("Provider 模型"),
-    "new-model",
-  );
-  await user.click(
-    within(dialog).getByRole("button", { name: "保存并继续" }),
-  );
+  await user.clear(within(dialog).getByLabelText("Provider 模型"));
+  await user.type(within(dialog).getByLabelText("Provider 模型"), "new-model");
+  await user.click(within(dialog).getByRole("button", { name: "保存并继续" }));
 
   expect(fetchMock).toHaveBeenCalledWith(
     "/api/settings",
@@ -292,4 +280,55 @@ test("saves application settings through the settings API", async () => {
       body: expect.stringContaining('"provider_model":"new-model"'),
     }),
   );
+});
+
+test("keeps the draft across navigation and filters the history", async () => {
+  stubFetch({ jobs: [[completedTranscriptOnlyJob()]] });
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("heading", { name: "sample.mp4" });
+  await user.click(screen.getByRole("button", { name: /新建任务/ }));
+  await user.upload(screen.getByLabelText("视频、音频或 SRT 文件"), new File(["audio"], "voice.wav"));
+  await user.click(screen.getByRole("button", { name: /sample.mp4/ }));
+  await user.keyboard("{Control>}n{/Control}");
+  expect(screen.getByText("voice.wav")).toBeVisible();
+  await user.type(screen.getByLabelText("搜索任务"), "other");
+  expect(screen.queryByText("sample.mp4")).not.toBeInTheDocument();
+  expect(screen.getByText("没有匹配的任务")).toBeVisible();
+});
+
+test("adds audio and subtitles together and removes individual files", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByText("暂无任务。");
+  const files = [new File(["voice"], "voice.wav"), new File(["sub"], "sub.srt")];
+  await user.upload(screen.getByLabelText("视频、音频或 SRT 文件"), files);
+  expect(screen.getByRole("button", { name: "开始任务 (2)" })).toBeEnabled();
+  await user.click(screen.getByRole("button", { name: "移除 voice.wav" }));
+  expect(screen.getByText("SRT 跳过")).toBeVisible();
+  await user.click(screen.getByLabelText("启用翻译"));
+  expect(screen.getByRole("button", { name: "开始任务" })).toBeEnabled();
+  expect(screen.queryByLabelText("目标语言")).not.toBeInTheDocument();
+});
+
+test("searches both subtitle tracks and copies only matching cues", async () => {
+  const user = userEvent.setup();
+  const mock = stubFetch({ jobs: [[completedTranscriptOnlyJob()]] });
+  const fallback = mock.getMockImplementation()!;
+  mock.mockImplementation((path: string) =>
+    path.endsWith("/captions")
+      ? Promise.resolve({
+          ok: true,
+          json: async () => [
+            { index: 1, start_ms: 1500, end_ms: 2000, text: "hello", translation: "你好" },
+            { index: 2, start_ms: 2200, end_ms: 3100, text: "world", translation: "世界" },
+          ],
+        })
+      : fallback(path),
+  );
+  render(<App />);
+  await user.type(await screen.findByPlaceholderText("搜索原文或译文"), "世界");
+  expect(screen.queryByText("hello")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "复制匹配项" }));
+  expect(await navigator.clipboard.readText()).toBe("world\n世界");
 });

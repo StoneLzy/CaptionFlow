@@ -1,6 +1,7 @@
 import shutil
 from pathlib import Path
 
+from app.jobs.names import sanitize_job_display_name
 from app.jobs.schemas import JobCreate, OutputFormat
 
 
@@ -15,6 +16,11 @@ FINAL_OUTPUT_KEYS = {
     "transcript_json",
     "merged_srt",
     "translation_srt",
+    "source_srt",
+    "source_txt",
+    "source_md",
+    "subtitles_json",
+    "bilingual_srt",
     "bilingual_txt",
     "bilingual_md",
 }
@@ -23,7 +29,7 @@ FINAL_OUTPUT_KEYS = {
 def resolve_output_directory(config: JobCreate, fallback_job_dir: Path) -> Path:
     raw = config.output_directory.strip()
     if not raw:
-        return fallback_job_dir
+        return fallback_job_dir.resolve()
     return Path(raw).expanduser().resolve()
 
 
@@ -41,15 +47,38 @@ def export_final_outputs(
         raise NotADirectoryError(str(output_dir))
 
     exported = dict(outputs)
+    prefix = ""
+    if config.export_prefix.strip():
+        name = sanitize_job_display_name(config.export_prefix, max_length=45).strip(". ")
+        if name:
+            prefix = name + "."
     for key, path_str in outputs.items():
         if key not in FINAL_OUTPUT_KEYS:
             continue
         source = Path(path_str)
         if not source.is_file():
             continue
-        target = output_dir / source.name
-        if source.resolve() != target.resolve():
-            shutil.copy2(source, target)
+        if source.parent.resolve() == output_dir:
+            continue
+        # A shared export directory must never overwrite an earlier job or a symlink.
+        base = source.with_name(prefix + source.name)
+        candidate = base
+        suffix = 1
+        while True:
+            target = output_dir / candidate.name
+            try:
+                stream = target.open("xb")
+            except FileExistsError:
+                suffix += 1
+                candidate = base.with_name(f"{base.stem} ({suffix}){base.suffix}")
+                continue
+            try:
+                with stream, source.open("rb") as reader:
+                    shutil.copyfileobj(reader, stream)
+            except BaseException:
+                target.unlink(missing_ok=True)
+                raise
+            break
         exported[key] = str(target)
     return exported
 

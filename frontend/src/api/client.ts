@@ -135,9 +135,7 @@ export async function fetchSettings(): Promise<AppSettings> {
   return response.json();
 }
 
-export async function updateSettings(
-  payload: AppSettingsUpdate,
-): Promise<AppSettings> {
+export async function updateSettings(payload: AppSettingsUpdate): Promise<AppSettings> {
   const response = await apiFetch("/api/settings", {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
@@ -263,4 +261,10 @@ export function outputDownloadUrl(jobId: string, outputKey: string): string {
 
 export function jobLogUrl(jobId: string, logName: "ytdlp" | "whisperkit"): string {
   return apiUrl(`/api/jobs/${jobId}/logs/${logName}`);
+}
+
+export async function fetchCaptions(jobId: string): Promise<import("../types").Cue[]> {
+  const response = await apiFetch(`/api/jobs/${jobId}/captions`);
+  if (!response.ok) throw new Error(await readApiError(response, "Cannot read captions"));
+  return response.json();
 }
